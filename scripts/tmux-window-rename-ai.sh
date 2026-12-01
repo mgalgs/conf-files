@@ -66,28 +66,36 @@ API_KEY="${TMUX_RENAME_API_KEY:-${OPENROUTER_API_KEY:-}}"
 MODEL="${TMUX_RENAME_MODEL:-anthropic/claude-haiku-4.5}"
 LOG="/tmp/tmux-window-rename-ai.log"
 
-# Summarize a Claude Code session transcript into a compact context block:
-# its AI title (the session's overall subject), the first user message (the
-# stated goal), and the last few conversation turns (the current focus). Pure
-# jq over the JSONL — no LLM, no network. Reads lines defensively with
+# Summarize a Claude Code or Antigravity CLI (agy) session transcript into a
+# compact context block: its AI title (when present), the first user message
+# (the stated goal), and the last few conversation turns (the current focus).
+# Pure jq over the JSONL — no LLM, no network. Reads lines defensively with
 # `fromjson?` so a partial final line (the session may be mid-write) is skipped
 # rather than aborting. Prints nothing if the transcript has no usable turns.
 transcript_context() {
     local file="$1"
     jq -Rrn '
-      [inputs | fromjson?] as $recs
+      [inputs
+       | select(test("\"type\"\\s*:\\s*\"(ai-title|user|assistant|USER_INPUT|PLANNER_RESPONSE)\""))
+       | fromjson?] as $recs
       | ($recs | map(select(.type == "ai-title" and ((.aiTitle // "") != "")))
               | last | .aiTitle // "") as $title
       | ( $recs
-          | map(select((.type == "user" or .type == "assistant")
-                       and ((.isSidechain // false) | not)))
           | map(
-              (.message.role // .type) as $role
-              | (.message.content) as $c
-              | if ($c | type) == "string" then {role: $role, text: $c}
-                elif ($c | type) == "array" then
-                  {role: $role, text: ($c | map(select(.type == "text") | .text // "") | join("\n"))}
-                else {role: $role, text: ""} end
+              if (.type == "user" or .type == "assistant") and ((.isSidechain // false) | not) then
+                (.message.role // .type) as $role
+                | (.message.content) as $c
+                | if ($c | type) == "string" then {role: $role, text: $c}
+                  elif ($c | type) == "array" then
+                    {role: $role, text: ($c | map(select(.type == "text") | .text // "") | join("\n"))}
+                  else {role: $role, text: ""} end
+              elif .type == "USER_INPUT" and ((.source // "USER_EXPLICIT") == "USER_EXPLICIT") then
+                {role: "user", text: ((.content // "")
+                  | sub("(?s)^.*?<USER_REQUEST>\\n?"; "")
+                  | sub("(?s)\\n?</USER_REQUEST>.*$"; ""))}
+              elif .type == "PLANNER_RESPONSE" then
+                {role: "assistant", text: (.content // "")}
+              else empty end
             )
           | map(select((.text // "") | gsub("^\\s+|\\s+$"; "") | length > 0))
         ) as $turns
@@ -112,6 +120,21 @@ transcript_context() {
     ' "$file" 2>/dev/null || true
 }
 
+# Extract session/conversation ID from a transcript path:
+#   Claude: .../<session-id>.jsonl
+#   agy:    .../<conversation-id>/.system_generated/logs/transcript*.jsonl
+transcript_session_id() {
+    local tp="$1"
+    case "$tp" in
+        */.system_generated/logs/transcript*.jsonl)
+            basename "${tp%/.system_generated/logs/transcript*.jsonl}"
+            ;;
+        *)
+            basename "$tp" .jsonl
+            ;;
+    esac
+}
+
 # Animate the window name while the model thinks. Frames are an array, not a
 # string: run-shell may give us the C locale, where substrings cut bytes.
 spin() { # spin <name>
@@ -133,8 +156,11 @@ stop_spin() {
 }
 
 # Lane-mail names, when lane-mail.sh is installed (empty otherwise): the lane
-# a Claude session registered, and the lane last used in a directory.
-lane_of_session() { CLAUDE_CODE_SESSION_ID="$1" lane-mail.sh registration 2>/dev/null || true; }
+# a session registered, and the lane last used in a directory.
+lane_of_session() {
+    CLAUDE_CODE_SESSION_ID="$1" ANTIGRAVITY_CONVERSATION_ID="$1" \
+        lane-mail.sh registration 2>/dev/null || true
+}
 lane_of_dir() { lane-mail.sh lane-for "$1" 2>/dev/null || true; }
 
 main() {
@@ -160,29 +186,36 @@ main() {
         [[ -z "$dir_lane" ]] || lanes+="Lane last used in this directory: ${dir_lane}
 "
 
-        # A pane running Claude Code is summarized from its session transcript
-        # rather than the visible TUI tail. The SessionStart hook recorded this
-        # pane's transcript path keyed by pane id; trust it only if the file
-        # still exists and lives under this pane's own project dir (Claude Code
-        # encodes the launch cwd by mapping every non-alphanumeric char to '-'),
-        # which rejects a stale mapping left by a since-closed pane.
-        if [[ "$cmd" == "claude" ]]; then
-            enc=$(printf '%s' "$path" | sed 's/[^a-zA-Z0-9]/-/g')
-            proj="$HOME/.claude/projects/$enc"
+        # A pane running Claude Code or Antigravity CLI (agy) is summarized
+        # from its session transcript rather than the visible TUI tail. The
+        # SessionStart hook recorded this pane's transcript path keyed by pane
+        # id; validate the path shape before trusting it to reject stale maps.
+        if [[ "$cmd" == "claude" || "$cmd" == "agy" ]]; then
             key=$(printf '%s' "$pane_id" | tr -c 'a-zA-Z0-9' '_')
             transcript=""
             if [[ -f "$map_root/$key" ]]; then
                 mapped=$(<"$map_root/$key")
-                if [[ -n "$mapped" && -f "$mapped" && "$mapped" == "$proj/"* ]]; then
-                    transcript="$mapped"
+                if [[ "$cmd" == "claude" ]]; then
+                    enc=$(printf '%s' "$path" | sed 's/[^a-zA-Z0-9]/-/g')
+                    proj="$HOME/.claude/projects/$enc"
+                    if [[ -n "$mapped" && -f "$mapped" && "$mapped" == "$proj/"* ]]; then
+                        transcript="$mapped"
+                    fi
+                else
+                    if [[ -n "$mapped" && -f "$mapped" \
+                        && "$mapped" == "$HOME/.gemini/antigravity"*"/brain/"*"/.system_generated/logs/transcript"*".jsonl" ]]; then
+                        transcript="$mapped"
+                    fi
                 fi
             fi
             if [[ -n "$transcript" ]]; then
-                lane=$(lane_of_session "$(basename "$transcript" .jsonl)")
+                lane=$(lane_of_session "$(transcript_session_id "$transcript")")
                 [[ -n "$window_lane" ]] || window_lane="$lane"
                 sess=$(transcript_context "$transcript")
                 if [[ -n "${sess//[[:space:]]/}" ]]; then
-                    context+="=== Pane ${pane_num} (Claude Code session) ===
+                    local label="Claude Code session"
+                    [[ "$cmd" == "agy" ]] && label="Antigravity session"
+                    context+="=== Pane ${pane_num} (${label}) ===
 Directory: ${path}
 ${lanes}${sess}
 
@@ -247,7 +280,7 @@ Rules for the names:
 - Best first. Lowercase. Aim for 8 characters or fewer; go longer only when a shorter name would be unclear. One word is best; two short hyphenated words at most. Abbreviate freely (wg, k8s, mig, cfg).
 - Drop file extensions and filler: a file named 'tmux-window-rename-ai.sh' becomes 'win-name', never 'tmux-window-rename-ai-sh'.
 - Ignore incidental noise: command flags, bare numbers and token counts (e.g. '32'), timestamps, shell prompts, and this renamer's own curl/jq/tmux commands are NEVER the subject.
-- For a pane marked '(Claude Code session)', name the task that session is working on: lean on its task heading and most recent turns, and prefer the current focus over the opening request when they differ.
+- For a pane marked '(Claude Code session)' or '(Antigravity session)', name the task that session is working on: lean on its task heading and most recent turns, and prefer the current focus over the opening request when they differ.
 - If a pane is just a TUI or an idle shell with no task, name it after that tool (htop, less, psql).
 
 Examples:
