@@ -36,3 +36,5 @@ mouse-scroll-multiplier = 0.95
 
 # Unbind Ctrl+Shift+P (conflicst with pi)
 keybind = ctrl+shift+p=unbind
+
+desktop-notifications = false
