@@ -156,12 +156,14 @@ stop_spin() {
 }
 
 # Lane-mail names, when lane-mail.sh is installed (empty otherwise): the lane
-# a session registered, and the lane last used in a directory.
+# a session registered, and the lane last used in a directory. tmux's
+# run-shell PATH lacks ~/.claude/scripts, so look there too.
+LANE_MAIL=$(command -v lane-mail.sh || echo "$HOME/.claude/scripts/lane-mail.sh")
 lane_of_session() {
     CLAUDE_CODE_SESSION_ID="$1" ANTIGRAVITY_CONVERSATION_ID="$1" \
-        lane-mail.sh registration 2>/dev/null || true
+        "$LANE_MAIL" registration 2>/dev/null || true
 }
-lane_of_dir() { lane-mail.sh lane-for "$1" 2>/dev/null || true; }
+lane_of_dir() { "$LANE_MAIL" lane-for "$1" 2>/dev/null || true; }
 
 main() {
     if ! $DRY_RUN; then
@@ -178,7 +180,7 @@ main() {
 
     for pane_id in $(tmux list-panes -t "$WINDOW_ID" -F '#{pane_id}'); do
         pane_num=$((pane_num + 1))
-        local cmd path enc proj key mapped transcript sess content visible
+        local cmd path enc key mapped transcript sess content visible
         local lane dir_lane lanes=""
         cmd=$(tmux display-message -t "$pane_id" -p '#{pane_current_command}')
         path=$(tmux display-message -t "$pane_id" -p '#{pane_current_path}')
@@ -196,9 +198,11 @@ main() {
             if [[ -f "$map_root/$key" ]]; then
                 mapped=$(<"$map_root/$key")
                 if [[ "$cmd" == "claude" ]]; then
+                    # The config dir varies by account world (~/.claude,
+                    # ~/.claude-personal, ...), so match any ~/.claude*.
                     enc=$(printf '%s' "$path" | sed 's/[^a-zA-Z0-9]/-/g')
-                    proj="$HOME/.claude/projects/$enc"
-                    if [[ -n "$mapped" && -f "$mapped" && "$mapped" == "$proj/"* ]]; then
+                    if [[ -n "$mapped" && -f "$mapped" \
+                        && "$mapped" == "$HOME"/.claude*([!/])/projects/"$enc"/* ]]; then
                         transcript="$mapped"
                     fi
                 else
